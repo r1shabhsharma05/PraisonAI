@@ -9,7 +9,7 @@
  * - Condition evaluation
  */
 
-import { evaluateWhen } from '../agent/engine/conditions';
+import { evaluateWhen, NUMBER, QUOTED } from '../agent/engine/conditions';
 import { matchesRegex } from '../utils/matches-regex';
 
 // ============================================================================
@@ -133,8 +133,8 @@ export class ExpressionCondition implements ConditionProtocol {
       if (expectedValue === 'true') expectedValue = true;
       else if (expectedValue === 'false') expectedValue = false;
       else if (expectedValue === 'null') expectedValue = null;
-      else if (/^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i.test(expectedValue)) expectedValue = parseFloat(expectedValue);
-      else if (/^(["']).*\1$/s.test(expectedValue)) expectedValue = expectedValue.slice(1, -1);
+      else if (NUMBER.test(expectedValue)) expectedValue = parseFloat(expectedValue);
+      else if (QUOTED.test(expectedValue)) expectedValue = expectedValue.slice(1, -1);
 
       switch (op) {
         case '===':

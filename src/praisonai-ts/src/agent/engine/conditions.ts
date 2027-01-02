@@ -44,8 +44,8 @@ export function valueText(value: unknown): string {
 
 const PLACEHOLDER = /\{\{([^}]+)\}\}/g;
 const OPERATOR = /\s(?:does\s+not\s+contain|not\s+contains|contains|not\s+in|in)\s|===|!==|>=|<=|==|!=|>|</i;
-const NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i;
-const QUOTED = /^(["'])(.*)\1$/s;
+export const NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?$/i;
+export const QUOTED = /^(["'])(.*)\1$/s;
 const JOINED = /\s(?:and|or)\s|&&|\|\|/i;
 const FALSY = new Set(['', 'false', 'no', 'off', 'none', 'null', 'undefined']);
 
