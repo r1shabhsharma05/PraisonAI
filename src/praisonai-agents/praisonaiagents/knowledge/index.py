@@ -149,7 +149,13 @@ class KeywordIndex:
     ) -> List[str]:
         """Add documents to the keyword index."""
         import uuid
-        
+
+        # Reject a mismatched batch before storing anything: zip would
+        # otherwise drop the tail silently while every ID is returned,
+        # leaving callers believing missing or stale documents are indexed.
+        for name, values in (("metadatas", metadatas), ("ids", ids)):
+            if values and len(values) != len(texts):
+                raise ValueError(f"{name} must have the same length as texts")
         metadatas = metadatas or [{} for _ in texts]
         ids = ids or [str(uuid.uuid4()) for _ in texts]
         
