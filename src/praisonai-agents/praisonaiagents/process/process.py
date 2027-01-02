@@ -1050,6 +1050,23 @@ class Process:
                     frames.append((nxt, iter(routes[nxt])))
 
     @staticmethod
+    def _condition_targets(condition, decision):
+        """Targets for a decision: exact key first, then case-insensitive.
+
+        The validated decision keeps the condition key's own casing
+        (e.g. "Approved"), so an exact lookup must come before any
+        lowercasing; the fallback covers raw/unvalidated answers.
+        """
+        if not condition or decision is None:
+            return []
+        if decision in condition:
+            return condition[decision]
+        wanted = str(decision).strip().casefold()
+        matches = [k for k in condition
+                   if isinstance(k, str) and k.strip().casefold() == wanted]
+        return condition[matches[0]] if len(matches) == 1 else []
+
+    @staticmethod
     def _log_workflow_exit(decision_str: str, pending: List[str]) -> None:
         """Log a decision exit (which stops the entire workflow, including pending branches)."""
         if pending:
@@ -1369,17 +1386,21 @@ Subtask: {st.name}
                         if current_task.condition:
                             # Get decision from result if available
                             decision_str = None
+                            decision_raw = None
                             if current_task.result:
                                 if current_task.result.pydantic and hasattr(current_task.result.pydantic, "decision"):
-                                    decision_str = current_task.result.pydantic.decision.lower().strip()
+                                    decision_raw = current_task.result.pydantic.decision
                                 elif current_task.result.raw:
-                                    decision_str = current_task.result.raw.lower().strip()
+                                    decision_raw = current_task.result.raw
+                                if decision_raw:
+                                    decision_str = decision_raw.lower().strip()
                             
                             # For loop tasks, use "done" to follow condition path
                             if current_task.task_type == "loop" and all(t.status == "completed" for t in subtasks):
                                 decision_str = "done"
+                                decision_raw = "done"
                             
-                            target_tasks = current_task.condition.get(decision_str, []) if decision_str else []
+                            target_tasks = self._condition_targets(current_task.condition, decision_raw)
                             task_value = target_tasks[0] if isinstance(target_tasks, list) else target_tasks
                             next_task = self._task_by_name(task_value)
                             if next_task:
@@ -1469,14 +1490,16 @@ Subtask: {st.name}
             if current_task and current_task.result and current_task.status != "failed":
                 if current_task.task_type in ["decision", "loop"]:
                     # Get decision from pydantic or raw response
-                    decision_str = current_task.result.raw.lower().strip()
+                    decision_raw = current_task.result.raw
                     if current_task.result.pydantic and hasattr(current_task.result.pydantic, "decision"):
-                        decision_str = current_task.result.pydantic.decision.lower().strip()
+                        decision_raw = current_task.result.pydantic.decision
+                    # Lowercased copy retained for VALIDATION_FAILURE_DECISIONS
+                    decision_str = decision_raw.lower().strip()
 
                     # Check if task has conditions and next_tasks
                     if current_task.condition:
-                        # Get target task based on decision
-                        target_tasks = current_task.condition.get(decision_str, [])
+                        # Exact validated key first, case-insensitive fallback
+                        target_tasks = self._condition_targets(current_task.condition, decision_raw)
                         # Handle all forms of exit conditions.
                         # An exit condition terminates the entire team workflow
                         # (including any remaining pending fan-out branches),

@@ -59,3 +59,35 @@ def test_unknown_decision_still_rejected():
 
     with pytest.raises(ValidationError):
         model(response="ok", decision="maybe")
+
+
+def test_agent_team_routes_capitalized_condition_key(monkeypatch):
+    from praisonaiagents import Agent, AgentTeam
+
+    calls = []
+
+    def chat(agent, *args, **kwargs):
+        calls.append(agent.name)
+        if agent.name == "Judge":
+            return '{"response": "ok", "decision": "approved"}'
+        return "published"
+
+    monkeypatch.setattr(Agent, "chat", chat)
+    judge = Agent(name="Judge", instructions="judge", output="silent")
+    publisher = Agent(name="Publisher", instructions="publish", output="silent")
+    check = Task(
+        name="check", description="check", expected_output="verdict",
+        agent=judge, is_start=True, task_type="decision",
+        condition={"Approved": ["publish"], "Rejected": ["exit"]},
+    )
+    publish = Task(
+        name="publish", description="publish", expected_output="done",
+        agent=publisher,
+    )
+    team = AgentTeam(
+        agents=[judge, publisher], tasks=[check, publish],
+        process="workflow", output="silent",
+    )
+    team.start()
+
+    assert "Publisher" in calls, f"target task never ran; calls={calls}"
