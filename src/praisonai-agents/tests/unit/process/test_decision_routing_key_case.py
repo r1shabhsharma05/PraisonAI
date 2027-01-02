@@ -16,6 +16,12 @@ from praisonaiagents import Task, TaskOutput
 from praisonaiagents.process import Process
 
 
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 class _ScriptedAgent:
     def __init__(self, name, out):
         self.name = name
@@ -32,18 +38,24 @@ class _ScriptedAgent:
         return self.out
 
 
-def _process(condition):
+def _process(condition, pending=False):
     collect = _ScriptedAgent("collector", "Collected only 3 items")
     judge = _ScriptedAgent("judge", "invalid")
     t1 = Task(name="collect_data", description="Collect data",
               expected_output="Data", agent=collect, is_start=True,
-              next_tasks=["validate_data"])
+              next_tasks=["validate_data", "other"] if pending
+              else ["validate_data"])
     t2 = Task(name="validate_data", description="Validate",
               expected_output="verdict", agent=judge, task_type="decision",
               condition=condition)
     t2.previous_tasks = ["collect_data"]
+    tasks = {t1.id: t1, t2.id: t2}
+    if pending:
+        t3 = Task(name="other", description="Other branch",
+                  expected_output="Data", agent=collect)
+        tasks[t3.id] = t3
     return Process(agents={"collector": collect, "judge": judge},
-                   tasks={t1.id: t1, t2.id: t2}, verbose=0)
+                   tasks=tasks, verbose=0)
 
 
 def _drive(process, limit=25):
@@ -97,3 +109,11 @@ def test_mixed_case_route_key_retries_sync():
 def test_lowercase_route_key_still_works():
     visited = _drive(_process({"valid": [], "invalid": ["collect_data"]}))
     assert visited.count("collect_data") > 1
+
+
+@pytest.mark.parametrize("empty_target", ["", [""]])
+def test_empty_route_target_stops_pending_branches(empty_target):
+    visited = _drive_sync(_process(
+        {"valid": ["collect_data"], "invalid": empty_target}, pending=True))
+    assert visited == ["collect_data", "validate_data"], (
+        f"empty target {empty_target!r} let pending branches run: {visited}")

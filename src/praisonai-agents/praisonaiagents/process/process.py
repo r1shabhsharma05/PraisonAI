@@ -1498,7 +1498,8 @@ Subtask: {st.name}
                         # An exit condition terminates the entire team workflow
                         # (including any remaining pending fan-out branches),
                         # not only the branch containing this decision task.
-                        if not target_tasks or target_tasks == "exit" or (isinstance(target_tasks, list) and (not target_tasks or target_tasks[0] == "exit")):
+                        first_target = target_tasks[0] if isinstance(target_tasks, list) and target_tasks else target_tasks
+                        if not target_tasks or (isinstance(first_target, str) and first_target.strip() in ("", "exit")):
                             self._log_workflow_exit(decision_str, pending)
                             self._set_workflow_finished_sync(True)
                             current_task = None
