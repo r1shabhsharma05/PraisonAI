@@ -1056,11 +1056,17 @@ class Process:
         The validated decision keeps the condition key's own casing
         (e.g. "Approved"), so an exact lookup must come before any
         lowercasing; the fallback covers raw/unvalidated answers.
+        Trimming first mirrors the generated validator: a padded exact
+        key (" Approved ") wins even when keys differ only by case,
+        while a padded non-exact variant stays ambiguous and routes
+        nowhere instead of guessing.
         """
         if not condition or decision is None:
             return []
         if decision in condition:
             return condition[decision]
+        if isinstance(decision, str) and decision.strip() in condition:
+            return condition[decision.strip()]
         wanted = str(decision).strip().casefold()
         matches = [k for k in condition
                    if isinstance(k, str) and k.strip().casefold() == wanted]
