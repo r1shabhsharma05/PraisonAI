@@ -32,7 +32,9 @@ describe('ExpressionCondition', () => {
   });
 
   it('does not read mismatched quotes as a string literal', () => {
-    expect(evaluateCondition('status == "ok\'', { status: 'ok' })).toBe(false);
+    // All quotes are closed, but the literal starts with " and ends with '.
+    // Stripping the outer characters would wrongly read it as ok"'.
+    expect(evaluateCondition("status == \"ok\"''", { status: "ok\"'" })).toBe(false);
   });
 
   it('looks up a bare variable', () => {
