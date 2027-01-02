@@ -2,7 +2,7 @@ from praisonaiagents._logging import get_logger
 import asyncio
 import inspect
 from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from ..output.models import TaskOutput
 from ..agent.agent import Agent
 import uuid
@@ -17,6 +17,27 @@ logger = get_logger(__name__)
 
 # Shared lifecycle manager (stateless, thread-safe)
 _lifecycle_manager = TaskLifecycleManager()
+
+
+def _canonical_decision(value, condition_keys):
+    """Map a model decision answer to its condition key.
+
+    Route matching is case-insensitive, so a structured answer that differs
+    only by case or surrounding whitespace should not fail Literal validation
+    before routing. An exact key always wins; when keys differ only by case
+    and the answer matches none exactly, it is left untouched so validation
+    rejects it instead of guessing a route.
+    """
+    if not isinstance(value, str) or value in condition_keys:
+        return value
+    stripped = value.strip()
+    if stripped in condition_keys:
+        return stripped
+    matches = [
+        key for key in condition_keys
+        if isinstance(key, str) and key.strip().casefold() == stripped.casefold()
+    ]
+    return matches[0] if len(matches) == 1 else value
 
 class Task:
     """
@@ -463,6 +484,11 @@ class Task:
                 response: str
                 decision: DecisionLiteral
 
+                @field_validator("decision", mode="before")
+                @classmethod
+                def _normalize_decision(cls, value):
+                    return _canonical_decision(value, condition_keys)
+
             self.output_pydantic = DecisionModel
 
         # If task_type="loop" and output_pydantic is not set
@@ -483,6 +509,11 @@ class Task:
                 response: str
                 decision: LoopLiteral
                 loop_id: str  # Additional field for loop
+
+                @field_validator("decision", mode="before")
+                @classmethod
+                def _normalize_decision(cls, value):
+                    return _canonical_decision(value, condition_keys)
 
             self.output_pydantic = LoopModel
 
