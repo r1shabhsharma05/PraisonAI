@@ -7,6 +7,7 @@ indexed when part of it was silently dropped.
 
 import pytest
 
+from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.knowledge.index import KeywordIndex
 
 TEXTS = ["alpha guide", "beta guide"]
@@ -25,8 +26,10 @@ TEXTS = ["alpha guide", "beta guide"]
 def test_mismatched_batch_is_rejected_without_storing_anything(kwargs):
     index = KeywordIndex()
 
-    with pytest.raises(ValueError, match="same length as texts"):
+    with pytest.raises(ValueError, match="same length as texts") as raised:
         index.add_documents(TEXTS, **kwargs)
+
+    assert isinstance(raised.value, PraisonAIError)
 
     assert index.stats().document_count == 0
     assert index.query("alpha beta") == []
