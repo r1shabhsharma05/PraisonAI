@@ -97,8 +97,8 @@ class DictCondition:
         surrounding whitespace on both sides, so a route declared as
         ``"Approved"`` matches an LLM answer of ``" approved\\n"``.
         Non-string decisions and keys keep exact matching. When two route
-        keys normalise to the same string, the later one wins, mirroring
-        duplicate keys in a dict literal.
+        keys differ only in case, the lowercase key wins, as it did before
+        route keys were normalised; otherwise the later normalised key wins.
         """
         decision = context.get(self.key, "")
         if not isinstance(decision, str):
@@ -109,6 +109,8 @@ class DictCondition:
                 # can never be a route key.
                 return False, []
         wanted = decision.strip().lower()
+        if wanted in self.routes:
+            return True, self.routes[wanted]
         found = False
         targets: Any = []
         for route_key, route_targets in self.routes.items():

@@ -158,6 +158,18 @@ class TestDictConditionForAgentTeam:
         assert cond.evaluate({"decision": "unknown"}) is False
         assert cond.get_target({"decision": "unknown"}) == []
 
+    def test_dict_condition_lowercase_key_wins_over_case_duplicate(self):
+        """Keys differing only in case keep the old lowercase winner."""
+        from praisonaiagents.conditions.evaluator import DictCondition
+
+        for routes in (
+            {"approved": ["publish"], "Approved": ["other"]},
+            {"Approved": ["other"], "approved": ["publish"]},
+        ):
+            cond = DictCondition(routes, key="decision")
+            assert cond.get_target({"decision": "Approved"}) == ["publish"]
+            assert cond.get_target({"decision": " approved\n"}) == ["publish"]
+
     def test_dict_condition_non_string_decision(self):
         """Non-string decisions keep exact matching and never raise."""
         from praisonaiagents.conditions.evaluator import DictCondition
