@@ -1617,10 +1617,20 @@ class WebSocketGateway:
                 "session_config": session_values,
             }
             auth_section = gateway_config.get("auth")
-            if isinstance(auth_section, Mapping) and "trusted_proxy" in auth_section:
-                from_dict_payload["auth"] = {
-                    "trusted_proxy": auth_section["trusted_proxy"]
-                }
+            if isinstance(auth_section, Mapping):
+                auth_payload = {}
+                if "trusted_proxy" in auth_section:
+                    auth_payload["trusted_proxy"] = auth_section["trusted_proxy"]
+                if "device_identity" in auth_section:
+                    auth_payload["device_identity"] = _substitute(auth_section["device_identity"])
+                if "devices" in auth_section:
+                    devices = auth_section["devices"]
+                    auth_payload["devices"] = (
+                        [_substitute(d) for d in devices] if isinstance(devices, list)
+                        else _substitute(devices)
+                    )
+                if auth_payload:
+                    from_dict_payload["auth"] = auth_payload
             config = from_dict(from_dict_payload)
         else:
             # Standalone Bot also supports Core releases predating from_dict.
@@ -1641,6 +1651,14 @@ class WebSocketGateway:
             config = GatewayConfig(
                 **config_values, session_config=SessionConfig(**session_values)
             )
+
+        auth = gateway_config.get("auth")
+        if (
+            isinstance(auth, Mapping)
+            and auth.get("device_identity") not in (None, False, "off")
+            and not hasattr(config, "device_identity")
+        ):
+            raise ValueError("gateway.auth.device_identity needs a newer praisonaiagents")
 
         # Close-the-loop opt-in (#3297): the core ``GatewayConfig`` dataclass
         # deliberately does not carry these knobs (kept lightweight), and the
@@ -1871,6 +1889,11 @@ class WebSocketGateway:
                 self.config.allowed_origins = [origin.strip() for origin in env_origins.split(",") if origin.strip()]
                 logger.info(f"Gateway using GATEWAY_ALLOWED_ORIGINS from environment: {self.config.allowed_origins}")
         
+        # Per-device sign-in on ``/ws``; built only when it is required.
+        self._device_gate = None
+        if self._devices_required():
+            self._device_check()
+
         self._host = self.config.host
         self._port = self.config.port
         
@@ -5676,6 +5699,14 @@ class WebSocketGateway:
                 })
                 return True
 
+        # ``hello`` and ``join`` are the only ways a frame can bind a session,
+        # and every other frame needs a connection that passed one of them.
+        if self._devices_required():
+            refusal = self._device_check().refusal(client_id, msg_type, data)
+            if refusal is not None:
+                await self._send_to_client(client_id, refusal)
+                return True
+
         if msg_type in _PUSH_FRAMES and self._push_enabled:
             await self._handle_push_frame(client_id, msg_type, data)
             return
@@ -7477,8 +7508,29 @@ class WebSocketGateway:
 
         return _relay
     
+    def _devices_required(self) -> bool:
+        """Whether ``/ws`` clients must prove an approved device."""
+        return getattr(self.config, "device_identity", "off") != "off"
+
+    def _device_check(self):
+        """The device gate, on the live ``gateway.auth.devices``.
+
+        ``required`` covers ``/ws`` only: HTTP routes keep their token check.
+        """
+        if getattr(self, "_device_gate", None) is None:
+            from .device_identity import DeviceGate
+
+            self._device_gate = DeviceGate()
+        self._device_gate.identity.approve_only(self.config.devices)
+        return self._device_gate
+
+    def _forget_device(self, client_id: str) -> None:
+        if getattr(self, "_device_gate", None) is not None:
+            self._device_gate.forget(client_id)
+
     def _register_client_conn(self, client_id: str, websocket: Any) -> "_ClientConn":
         """Create and start a bounded outbound connection for a client."""
+        self._forget_device(client_id)  # a new connection proves itself again
         conn = _ClientConn(
             websocket,
             client_id,
@@ -7494,6 +7546,7 @@ class WebSocketGateway:
 
     async def _teardown_client_conn(self, client_id: str) -> None:
         """Stop and remove a client's bounded outbound connection."""
+        self._forget_device(client_id)
         self._client_last_seen.pop(client_id, None)
         conn = self._client_conns.pop(client_id, None)
         if conn is not None:
@@ -9945,6 +9998,8 @@ class WebSocketGateway:
 
     def _event_visible_to(self, event: GatewayEvent, client_id: str) -> bool:
         """Whether ``event`` should be delivered to ``client_id`` given its scopes."""
+        if self._devices_required() and not self._device_check().device_of(client_id):
+            return False
         # Issue #6253: an event sourced from an agent outside the client's
         # operator grant is withheld; non-agent (system) events are unaffected.
         source = getattr(event, "source", None)
@@ -15471,6 +15526,7 @@ class WebSocketGateway:
         try:
             new_cfg = self.load_gateway_config(config_path)
             operator_policy = self._yaml_operator_policy(new_cfg.get("gateway"))
+            device_policy = self._yaml_device_policy(new_cfg.get("gateway"))
             self._check_reloaded_auth_token(new_cfg.get("gateway"), operator_policy)
             trusted_proxy_policy = self._yaml_trusted_proxy_auth(new_cfg.get("gateway"))
             if trusted_proxy_policy is None and self._yaml_declares_trusted_proxy():
@@ -15500,6 +15556,9 @@ class WebSocketGateway:
             self._record_reload_status("failed", error=str(e))
             return
 
+        # A removed device loses access now, even if the rest of the reload fails.
+        await self._apply_device_policy(device_policy, revoke_only=True)
+
         # Issue #6004: opening downstream MCP servers waits for their startup
         # handshake, so do it off the serving loop; the agent builders below
         # then reuse the pooled clients without blocking.
@@ -15518,6 +15577,7 @@ class WebSocketGateway:
             # Sign-in rules first, before anything of this file goes live.
             await self._apply_operator_policy(operator_policy)
             await self._apply_trusted_proxy_policy(trusted_proxy_policy, new_cfg.get("gateway"))
+            await self._apply_device_policy(device_policy)
             # Issue #3049: don't publish the applied revision until the runtime
             # (channels + agents) has actually been brought up. If any awaited
             # step below raises, we record a ``failed`` outcome and leave the
@@ -15568,6 +15628,8 @@ class WebSocketGateway:
         changed_paths = self._diff_config_paths(self._loaded_config, new_cfg)
         
         if not changed_paths:
+            # A rejected reload may have removed a device that this file still lists.
+            await self._apply_device_policy(device_policy)
             logger.info("No changes detected in config")
             self._record_reload_status("no_changes")
             return
@@ -15769,6 +15831,7 @@ class WebSocketGateway:
         await self._apply_trusted_proxy_policy(
             trusted_proxy_policy, new_cfg.get("gateway")
         )
+        await self._apply_device_policy(device_policy)
 
         # Update stored config
         self._loaded_config = new_cfg
@@ -15873,6 +15936,70 @@ class WebSocketGateway:
         for client_id in stale:
             await self._force_close_credentials_rotated(client_id)
         logger.info("Gateway operator policy reloaded; closed %d session(s)", len(stale))
+        return len(stale)
+
+    def _yaml_device_policy(self, gw_cfg: Any) -> Optional[Tuple[str, List[str]]]:
+        """``(device_identity, devices)`` for this YAML, or None if it never set either.
+
+        A key taken out of the file returns to its default; one the file never
+        had keeps the value set in Python. Raises ``ValueError`` when the
+        setting is invalid or cannot be enforced.
+        """
+        def written(section: Any) -> set:
+            auth = section.get("auth") if isinstance(section, dict) else None
+            return {k for k in ("device_identity", "devices") if isinstance(auth, dict) and k in auth}
+
+        before = written((self._loaded_config or {}).get("gateway"))
+        if not before and not written(gw_cfg):
+            return None
+        try:
+            from praisonaiagents.gateway.config import parse_device_identity
+        except ImportError:
+            raise ValueError(
+                "gateway.auth.device_identity needs a newer praisonaiagents"
+            ) from None
+        mode, devices = parse_device_identity(
+            gw_cfg if isinstance(gw_cfg, dict) else {},
+            mode="off" if "device_identity" in before else getattr(self.config, "device_identity", "off"),
+            devices=[] if "devices" in before else getattr(self.config, "devices", []),
+        )
+        if mode != "off":
+            from .device_identity import require_cryptography
+
+            try:
+                require_cryptography()
+            except ImportError as exc:
+                raise ValueError(str(exc)) from exc
+        return mode, devices
+
+    async def _apply_device_policy(
+        self, policy: Optional[Tuple[str, List[str]]], *, revoke_only: bool = False
+    ) -> int:
+        """Adopt the device sign-in of a reload and close the sessions it ends.
+
+        ``revoke_only`` applies just the removal of devices from a list that is
+        already enforced. Returns the number of sessions closed.
+        """
+        if policy is None:
+            return 0
+        mode, devices = policy
+        required = self._devices_required()
+        if revoke_only:
+            if mode == "off" or not required:
+                return 0
+            devices = [d for d in self.config.devices if d in devices]
+        self.config.device_identity, self.config.devices = mode, list(devices)
+        if mode == "off":
+            self._device_gate = None
+            return 0
+        gate = self._device_check()
+        # Newly required: no connected client has proven a device.
+        stale = gate.clients_without(devices) if required else list(self._client_scopes)
+        # Together: each close drops its client from delivery before it first waits,
+        # so no revoked client gets frames while another one is still closing.
+        await asyncio.gather(*(self._force_close_credentials_rotated(c) for c in stale))
+        if stale:
+            logger.info("Gateway devices reloaded; closed %d session(s)", len(stale))
         return len(stale)
 
     def _yaml_declares_trusted_proxy(self) -> bool:
@@ -16497,6 +16624,9 @@ class WebSocketGateway:
         _policy = self._yaml_operator_policy(gw_cfg)
         if _policy is not None:
             self.config.auth_scopes = _policy
+        _devices = self._yaml_device_policy(gw_cfg)
+        if _devices is not None:
+            self.config.device_identity, self.config.devices = _devices
         # Issue #8279: apply YAML trusted-proxy auth policy when declared.
         _yaml_tok = self._yaml_auth_token(gw_cfg)
         if _yaml_tok and (self._auth_token_generated or not self.config.auth_token):

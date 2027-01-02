@@ -11,11 +11,15 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from enum import Enum
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import PraisonAIError
 from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
 import math
 from ._factory_registry import FactoryRegistry
 
 logger = get_logger(__name__)
+
+class _KeywordBatchSizeError(ValueError, PraisonAIError):
+    """The number of records differs across keyword batch fields."""
 
 class IndexType(str, Enum):
     """Available index types."""
@@ -149,7 +153,13 @@ class KeywordIndex:
     ) -> List[str]:
         """Add documents to the keyword index."""
         import uuid
-        
+
+        # Reject a mismatched batch before storing anything: zip would
+        # otherwise drop the tail silently while every ID is returned,
+        # leaving callers believing missing or stale documents are indexed.
+        for name, values in (("metadatas", metadatas), ("ids", ids)):
+            if values and len(values) != len(texts):
+                raise _KeywordBatchSizeError(f"{name} must have the same length as texts")
         metadatas = metadatas or [{} for _ in texts]
         ids = ids or [str(uuid.uuid4()) for _ in texts]
         

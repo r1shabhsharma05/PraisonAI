@@ -11,11 +11,45 @@ from ..output.models import TaskOutput
 from ..task.task import Task
 from ..main import clean_triple_backticks, display_error
 from ..run_outcome import AgentRunOutcome, RunStatus, validate_decision_string
+from ..conditions.evaluator import DictCondition
 from .manager_schema import ManagerInstructions
 import csv
 import os
 
 logger = get_logger(__name__)
+
+
+def _condition_targets(condition, decision, default=None):
+    """Targets for ``decision`` in a task ``condition`` dict, or ``default``.
+
+    An exact key wins first, then a trimmed exact key -- mirroring the
+    generated decision validator, so a padded exact answer (``" Approved "``)
+    routes to ``"Approved"`` even when keys differ only by case. Otherwise
+    route keys match the way ``DictCondition`` matches them --
+    case-insensitively and ignoring surrounding whitespace -- because a route
+    declared ``"Approved"`` must not miss a lowercased answer and end the
+    workflow as if it were an exit condition. A non-exact answer matching
+    several keys that differ only by case is ambiguous and routes nowhere
+    instead of guessing.
+    """
+    if not isinstance(condition, dict) or decision is None:
+        return default
+    if isinstance(decision, str):
+        for key in (decision, decision.strip()):
+            if key in condition:
+                targets = condition[key]
+                if isinstance(targets, str):
+                    return [targets]
+                return list(targets) if targets else []
+        wanted = decision.strip().casefold()
+        matches = [k for k in condition
+                   if isinstance(k, str) and k.strip().casefold() == wanted]
+        if len(matches) > 1:
+            return default
+    cond = DictCondition(condition)
+    if not cond.evaluate({"decision": decision}):
+        return default
+    return cond.get_target({"decision": decision})
 
 
 def task_choices(task) -> List[str]:
@@ -667,7 +701,7 @@ class Process:
             routed = self._resolve_when_routing(loop_task)
             if routed or not loop_task.next_tasks:
                 return routed
-        target = (loop_task.condition or {}).get("done", loop_task.next_tasks)
+        target = _condition_targets(loop_task.condition, "done", loop_task.next_tasks)
         name = next(iter(target), None) if isinstance(target, (list, tuple)) else target
         next_task = self._task_by_name(name) if name else None
         if next_task:
@@ -995,7 +1029,7 @@ class Process:
             if self._has_when_routing(task) and task.then_task in tasks_by_name:
                 targets.append(task.then_task)
             elif task.task_type == "loop":
-                after = (task.condition or {}).get("done", task.next_tasks)
+                after = _condition_targets(task.condition, "done", task.next_tasks)
                 first = next(iter(after), None) if isinstance(after, (list, tuple)) else after
                 if first in tasks_by_name:
                     targets.append(first)
@@ -1048,29 +1082,6 @@ class Process:
                     pos[nxt] = len(stack)
                     stack.append(nxt)
                     frames.append((nxt, iter(routes[nxt])))
-
-    @staticmethod
-    def _condition_targets(condition, decision):
-        """Targets for a decision: exact key first, then case-insensitive.
-
-        The validated decision keeps the condition key's own casing
-        (e.g. "Approved"), so an exact lookup must come before any
-        lowercasing; the fallback covers raw/unvalidated answers.
-        Trimming first mirrors the generated validator: a padded exact
-        key (" Approved ") wins even when keys differ only by case,
-        while a padded non-exact variant stays ambiguous and routes
-        nowhere instead of guessing.
-        """
-        if not condition or decision is None:
-            return []
-        if decision in condition:
-            return condition[decision]
-        if isinstance(decision, str) and decision.strip() in condition:
-            return condition[decision.strip()]
-        wanted = str(decision).strip().casefold()
-        matches = [k for k in condition
-                   if isinstance(k, str) and k.strip().casefold() == wanted]
-        return condition[matches[0]] if len(matches) == 1 else []
 
     @staticmethod
     def _log_workflow_exit(decision_str: str, pending: List[str]) -> None:
@@ -1406,7 +1417,7 @@ Subtask: {st.name}
                                 decision_str = "done"
                                 decision_raw = "done"
                             
-                            target_tasks = self._condition_targets(current_task.condition, decision_raw)
+                            target_tasks = _condition_targets(current_task.condition, decision_raw, []) if decision_str else []
                             task_value = target_tasks[0] if isinstance(target_tasks, list) else target_tasks
                             next_task = self._task_by_name(task_value)
                             if next_task:
@@ -1505,12 +1516,13 @@ Subtask: {st.name}
                     # Check if task has conditions and next_tasks
                     if current_task.condition:
                         # Exact validated key first, case-insensitive fallback
-                        target_tasks = self._condition_targets(current_task.condition, decision_raw)
+                        target_tasks = _condition_targets(current_task.condition, decision_raw, [])
                         # Handle all forms of exit conditions.
                         # An exit condition terminates the entire team workflow
                         # (including any remaining pending fan-out branches),
                         # not only the branch containing this decision task.
-                        if not target_tasks or target_tasks == "exit" or (isinstance(target_tasks, list) and (not target_tasks or target_tasks[0] == "exit")):
+                        first_target = target_tasks[0] if isinstance(target_tasks, list) and target_tasks else target_tasks
+                        if not target_tasks or (isinstance(first_target, str) and first_target.strip() in ("", "exit")):
                             self._log_workflow_exit(decision_str, pending)
                             self._set_workflow_finished_sync(True)
                             current_task = None

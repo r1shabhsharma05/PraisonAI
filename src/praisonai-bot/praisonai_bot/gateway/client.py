@@ -11,7 +11,7 @@ import logging
 import random
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
 from urllib.parse import quote
 
@@ -136,6 +136,7 @@ class GatewayClient:
         capabilities: Optional[List[str]] = None,
         auto_resync: bool = True,
         resync_gap_threshold: int = 1,
+        device_key: Optional[str] = None,
     ):
         """Initialize the gateway client.
         
@@ -158,6 +159,10 @@ class GatewayClient:
                 disconnected.
             resync_gap_threshold: Minimum number of missed sequence numbers
                 required to trigger automatic resynchronization (must be >= 1).
+            device_key: Path of this device's private key, for a gateway with
+                ``gateway.auth.device_identity: required``. The file is created
+                (mode 0600) when the gateway first asks for a proof. Needs
+                ``pip install "praisonai-bot[device-identity]"``.
 
         Raises:
             InsecureGatewayTransportError: If ``url`` is plaintext ``ws://``
@@ -182,6 +187,7 @@ class GatewayClient:
         )
         self.auto_resync = auto_resync
         self.resync_gap_threshold = resync_gap_threshold
+        self.device_key = device_key
         
         self._ws: Optional[WebSocketClientProtocol] = None
         self._state = ConnectionState.DISCONNECTED
@@ -459,6 +465,8 @@ class GatewayClient:
         except asyncio.TimeoutError:
             raise ConnectionError("Handshake timed out")
         data = json.loads(response)
+        if data.get("type") == "hello_error" and data.get("device_nonce"):
+            data = await self._prove_device(hello_msg, data)
         reply_type = data.get("type")
         
         if reply_type == "hello_ok":
@@ -487,6 +495,44 @@ class GatewayClient:
         else:
             raise ConnectionError(f"Unexpected handshake reply: {reply_type}")
     
+    async def _prove_device(
+        self, hello_msg: Dict[str, Any], challenge: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Sign the gateway's nonce, send ``hello`` once more and return the reply."""
+        if not self.device_key:
+            raise GatewayConnectError(
+                ConnectErrorCode.AUTH_UNAUTHORIZED,
+                challenge.get("next_step"),
+                "This gateway requires a device key. Set GatewayClient(device_key=<path>), "
+                "then add the device id to gateway.auth.devices.",
+            )
+        try:
+            from .device_identity import load_or_create_device_key, sign_challenge
+
+            proof = sign_challenge(
+                load_or_create_device_key(self.device_key),
+                str(challenge["device_nonce"]),
+                self.agent_id,
+            )
+        except (ImportError, OSError, ValueError) as exc:
+            raise GatewayConnectError(
+                ConnectErrorCode.CONFIGURATION_ERROR, "do_not_retry", str(exc)
+            ) from exc
+        await self._ws.send(json.dumps({**hello_msg, "device": asdict(proof)}))
+        try:
+            response = await asyncio.wait_for(self._ws.recv(), timeout=10.0)
+        except asyncio.TimeoutError:
+            raise ConnectionError("Handshake timed out")
+        data = json.loads(response)
+        if data.get("type") == "hello_error" and data.get("next") == "approve_device":
+            raise GatewayConnectError(
+                ConnectErrorCode.AUTH_UNAUTHORIZED,
+                data.get("next_step"),
+                f"{data.get('message', 'Device proof refused')}. To approve this device, "
+                f"add its id to gateway.auth.devices: {proof.device_id}",
+            )
+        return data
+
     def _adopt_replay_cursor(
         self, session_id: Optional[str], server_cursor: int, resume_fields: Dict[str, Any],
         *, resync_required: bool,

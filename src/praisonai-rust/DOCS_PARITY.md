@@ -42,7 +42,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Events | 3 | 1 | 163 |
 | ✅ Execution | 3 | 1 | 103 |
 | ✅ Failover | 4 | 1 | 414 |
-| ✅ Files | 3 | 1 | 187 |
+| ✅ Files | 4 | 1 | 187 |
 | ✅ Flow | 2 | 1 | 118 |
 | ✅ Gateway | 8 | 1 | 128 |
 | ✅ Guardrails | 11 | 1 | 327 |
@@ -79,7 +79,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Telemetry | 4 | 1 | 115 |
 | ✅ Templates | 1 | 1 | 66 |
 | ✅ Token Management | 2 | 1 | 200 |
-| ✅ Tools | 17 | 1 | 409 |
+| ✅ Tools | 18 | 1 | 409 |
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 64 |

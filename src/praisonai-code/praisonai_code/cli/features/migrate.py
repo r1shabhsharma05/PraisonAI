@@ -1141,6 +1141,7 @@ def handle_migrate_command(args) -> int:
 
 def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: bool, max_retries: int, llm: str) -> int:
     """Handle AI-driven migration using AgentFlow."""
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.progress import Progress, SpinnerColumn, TextColumn
     
@@ -1208,7 +1209,7 @@ def _handle_ai_migration(console, source: str, target: Optional[str], dry_run: b
         if result.errors:
             console.print("\n[bold red]Errors:[/bold red]")
             for error in result.errors:
-                console.print(f"  • {error}")
+                console.print(f"  • {escape(error)}")
         
         if result.warnings:
             console.print("\n[bold yellow]Warnings:[/bold yellow]")

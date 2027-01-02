@@ -55,20 +55,20 @@ def test_ambiguous_case_variant_is_not_guessed():
 
 
 def test_router_padded_exact_key_wins_when_keys_differ_only_by_case():
-    from praisonaiagents.process import Process
+    from praisonaiagents.process.process import _condition_targets
 
     condition = {"Approved": ["a"], "approved": ["b"]}
 
-    assert Process._condition_targets(condition, " Approved ") == ["a"]
-    assert Process._condition_targets(condition, "\tapproved\n") == ["b"]
+    assert _condition_targets(condition, " Approved ") == ["a"]
+    assert _condition_targets(condition, "\tapproved\n") == ["b"]
 
 
 def test_router_ambiguous_padded_case_variant_is_not_guessed():
-    from praisonaiagents.process import Process
+    from praisonaiagents.process.process import _condition_targets
 
     condition = {"Approved": ["a"], "approved": ["b"]}
 
-    assert Process._condition_targets(condition, " APPROVED ") == []
+    assert _condition_targets(condition, " APPROVED ", []) == []
 
 
 def test_unknown_decision_still_rejected():

@@ -1053,6 +1053,9 @@ def _decode_device(data: Any) -> DeviceAuth:
     )
 
 
+decode_device = _decode_device  # public name for other PraisonAI packages (G-22)
+
+
 # Discriminated union of the validated inbound frame types the gateway accepts.
 ClientFrame = Union["HelloParams", MessageParams, LeaveParams, JoinParams]
 

@@ -26,9 +26,69 @@ pub mod macro_support;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
+
+/// Task-local execution metadata available to tools while invoked by an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ToolExecutionContext {
+    /// Identifier of the active agent run.
+    pub run_id: String,
+    /// Zero-based step index of the active run.
+    pub step: usize,
+    /// Tool call identifier assigned by the model or engine.
+    pub tool_call_id: String,
+    /// Deterministic idempotency key formatted as `{run_id}-{step}-{tool_call_id}`.
+    pub idempotency_key: String,
+}
+
+impl ToolExecutionContext {
+    /// Build a tool execution context with its deterministic idempotency key.
+    pub fn new(
+        run_id: impl Into<String>,
+        step: usize,
+        tool_call_id: impl Into<String>,
+    ) -> Self {
+        let run_id = run_id.into();
+        let tool_call_id = tool_call_id.into();
+        let idempotency_key = format!("{run_id}-{step}-{tool_call_id}");
+        Self {
+            run_id,
+            step,
+            tool_call_id,
+            idempotency_key,
+        }
+    }
+}
+
+tokio::task_local! {
+    static TOOL_EXECUTION_CONTEXT: ToolExecutionContext;
+}
+
+/// Return the active [`ToolExecutionContext`] for the currently executing tool,
+/// or `None` when called outside an engine-dispatched tool execution.
+pub fn current_tool_context() -> Option<ToolExecutionContext> {
+    TOOL_EXECUTION_CONTEXT.try_with(Clone::clone).ok()
+}
+
+/// Return the deterministic idempotency key (`{run_id}-{step}-{tool_call_id}`)
+/// for the currently executing tool, or `None` outside tool execution.
+pub fn current_idempotency_key() -> Option<String> {
+    TOOL_EXECUTION_CONTEXT
+        .try_with(|ctx| ctx.idempotency_key.clone())
+        .ok()
+}
+
+/// Run `f` with `ctx` bound in the task-local tool execution context.
+pub(crate) async fn scope_tool_context<F: Future>(
+    ctx: ToolExecutionContext,
+    f: F,
+) -> F::Output {
+    TOOL_EXECUTION_CONTEXT.scope(ctx, f).await
+}
 
 /// Result of a tool execution
 ///

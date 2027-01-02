@@ -311,11 +311,15 @@ def _scrub_content(content: Any) -> Any:
 
 
 def _scrub_messages(messages: Any) -> list:
-    """Copies of ``messages`` with their content and tool-call arguments scrubbed."""
+    """Copies of ``messages`` with their content, reasoning text and tool-call arguments scrubbed."""
     scrubbed = []
     for m in messages or []:
         if isinstance(m, dict):
-            m = {**m, "content": _scrub_content(m["content"])} if m.get("content") else dict(m)
+            m = dict(m)
+            # ``_reasoning_content`` is sent on as ``reasoning_content`` to a model that asks for it back.
+            for field in ("content", "reasoning_content", "_reasoning_content"):
+                if m.get(field):
+                    m[field] = _scrub_content(m[field])
             if m.get("tool_calls"):
                 m["tool_calls"] = copy.deepcopy(m["tool_calls"])
                 for call in m["tool_calls"]:
@@ -346,7 +350,8 @@ def enable_pii_redaction() -> str:
     """Register a hook that scrubs secrets from every message sent to a model.
 
     It covers each request of a turn: prompts, content parts, tool results,
-    tool-call arguments and steering notes. The conversation itself is kept as is.
+    reasoning text that goes back to the model, tool-call arguments and steering
+    notes. The conversation itself is kept as is.
     A custom model object that runs its own tool loop gets the first request only.
 
     Idempotent — calling twice leaves exactly one hook registered.

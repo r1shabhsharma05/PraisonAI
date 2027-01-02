@@ -27,17 +27,21 @@ use tracing::Instrument;
 use super::controls::{self, Controls};
 use super::events::{AgentEvent, Emitter, Progress, RunOutput, ToolCallRecord};
 use super::{as_tool, AgentConfig};
+use crate::checkpoint::{CheckpointStatus, CheckpointStore, RunCheckpoint};
 use crate::context::complete_tool_turns;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::guardrails::GuardrailVerdict;
 use crate::hooks::{HookEvent, HookInput, IS_REASONING};
 use crate::llm::{
     forget_context, infer_provider_name, without_fence, ImageInput, LlmEvent, LlmProvider,
-    LlmRequest, LlmResponse, Message, OutputSchema, ToolCall, Usage,
+    LlmRequest, LlmResponse, Message, OutputSchema, Role, ToolCall, Usage,
 };
 use crate::memory::Memory;
 use crate::session::{SessionMessage, SessionStore};
-use crate::tools::{validate_tool_name, Tool, ToolDefinition, ToolRegistry, ToolResult};
+use crate::tools::{
+    scope_tool_context, validate_tool_name, Tool, ToolDefinition, ToolExecutionContext,
+    ToolRegistry, ToolResult,
+};
 
 /// How the tools of one reply are run.
 #[derive(Debug, Clone)]
@@ -132,6 +136,7 @@ pub(super) struct Engine {
     pub(super) controls: Controls,
     pub(super) session_id: Option<String>,
     pub(super) session: Option<SessionLink>,
+    pub(super) checkpoint_store: Option<Arc<dyn CheckpointStore>>,
     /// For runs that bring none of their own.
     pub(super) output_schema: Option<Arc<OutputSchema>>,
 }
@@ -374,6 +379,28 @@ enum Answer {
     Retry(String),
 }
 
+/// Entry mode for [`Engine::run_mode`].
+enum RunMode {
+    Fresh {
+        run_id: String,
+        prompt: String,
+        images: Vec<ImageInput>,
+    },
+    Resume {
+        run_id: String,
+    },
+}
+
+/// Mutable state of an in-flight agent loop, tracked for step checkpointing.
+struct LoopState {
+    run_id: String,
+    step: usize,
+    turn: usize,
+    messages: Vec<Message>,
+    pending_tool_calls: Vec<ToolCall>,
+    completed: bool,
+}
+
 impl Engine {
     /// Run one turn. Dropping the returned future cancels it, including tools
     /// that are running, and leaves the history as it was. `schema`, if any, has
@@ -382,6 +409,53 @@ impl Engine {
         self: Arc<Self>,
         prompt: String,
         images: Vec<ImageInput>,
+        schema: Option<Arc<OutputSchema>>,
+        events: Emitter,
+        output: Progress,
+    ) -> Result<RunOutput> {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.run_with_id(run_id, prompt, images, schema, events, output)
+            .await
+    }
+
+    /// Run one turn under a caller-provided `run_id`.
+    pub(super) async fn run_with_id(
+        self: Arc<Self>,
+        run_id: String,
+        prompt: String,
+        images: Vec<ImageInput>,
+        schema: Option<Arc<OutputSchema>>,
+        events: Emitter,
+        output: Progress,
+    ) -> Result<RunOutput> {
+        self.run_mode(
+            RunMode::Fresh {
+                run_id,
+                prompt,
+                images,
+            },
+            schema,
+            events,
+            output,
+        )
+        .await
+    }
+
+    /// Resume a previously checkpointed run by `run_id`.
+    pub(super) async fn resume(
+        self: Arc<Self>,
+        run_id: String,
+        schema: Option<Arc<OutputSchema>>,
+        events: Emitter,
+        output: Progress,
+    ) -> Result<RunOutput> {
+        self.run_mode(RunMode::Resume { run_id }, schema, events, output)
+            .await
+    }
+
+    async fn run_mode(
+        self: Arc<Self>,
+        mode: RunMode,
         schema: Option<Arc<OutputSchema>>,
         events: Emitter,
         output: Progress,
@@ -423,8 +497,21 @@ impl Engine {
 
             let engine = Arc::clone(&self);
             as_tool::within(&engine.id, async move {
-                let run = Arc::clone(&self).drive(prompt, images, schema, events, &output);
-                match run.await {
+                let run = match mode {
+                    RunMode::Fresh {
+                        run_id,
+                        prompt,
+                        images,
+                    } => Arc::clone(&self)
+                        .drive(run_id, prompt, images, schema, events, &output)
+                        .await,
+                    RunMode::Resume { run_id } => {
+                        Arc::clone(&self)
+                            .drive_resume(run_id, schema, events, &output)
+                            .await
+                    }
+                };
+                match run {
                     Ok(()) => {
                         cancel_guard.finish();
                         let run_output = output.take();
@@ -454,16 +541,7 @@ impl Engine {
         .await
     }
 
-    async fn drive(
-        self: Arc<Self>,
-        prompt: String,
-        images: Vec<ImageInput>,
-        schema: Option<Arc<OutputSchema>>,
-        events: Emitter,
-        output: &Progress,
-    ) -> Result<()> {
-        let schema = schema.as_deref();
-
+    async fn load_session_if_configured(&self) -> Result<()> {
         // Restore persisted session history once before running hooks or reading memory.
         if let Some(session) = &self.session {
             session
@@ -474,11 +552,37 @@ impl Engine {
                 self.controls.observe(event, || self.about(event)).await;
             }
         }
+        Ok(())
+    }
+
+    async fn drive(
+        self: Arc<Self>,
+        run_id: String,
+        prompt: String,
+        images: Vec<ImageInput>,
+        schema: Option<Arc<OutputSchema>>,
+        events: Emitter,
+        output: &Progress,
+    ) -> Result<()> {
+        let schema = schema.as_deref();
+        self.load_session_if_configured().await?;
 
         let Some(prompt) = self.before_run(prompt, output).await? else {
             let content = output.lock().content.clone();
             self.check_replacement(schema, &content, output)?;
             emit_text(&events, &content).await;
+            if self.checkpoint_store.is_some() {
+                let state = LoopState {
+                    run_id,
+                    step: 0,
+                    turn: 0,
+                    messages: Vec::new(),
+                    pending_tool_calls: Vec::new(),
+                    completed: true,
+                };
+                self.save_checkpoint(&state, output, CheckpointStatus::Completed, Some(content))
+                    .await?;
+            }
             return Ok(());
         };
 
@@ -491,6 +595,116 @@ impl Engine {
         messages.extend(complete_tool_turns(history));
         let turn = messages.len();
         messages.push(Message::user(prompt).with_images(images));
+
+        let state = LoopState {
+            run_id,
+            step: 0,
+            turn,
+            messages,
+            pending_tool_calls: Vec::new(),
+            completed: false,
+        };
+        self.drive_loop(state, schema, &events, output).await
+    }
+
+    async fn drive_resume(
+        self: Arc<Self>,
+        run_id: String,
+        schema: Option<Arc<OutputSchema>>,
+        events: Emitter,
+        output: &Progress,
+    ) -> Result<()> {
+        let store = self.checkpoint_store.as_ref().ok_or_else(|| {
+            Error::config("cannot resume a run without a configured checkpoint_store")
+        })?;
+        let checkpoint = store
+            .load(&run_id)
+            .await?
+            .ok_or_else(|| Error::agent(format!("no checkpoint found for run_id '{run_id}'")))?;
+
+        if checkpoint.status == CheckpointStatus::Completed {
+            let content = checkpoint.final_text.unwrap_or_default();
+            {
+                let mut out = output.lock();
+                out.content = content.clone();
+                out.usage = checkpoint.usage;
+                out.iterations = checkpoint.step;
+                out.tool_calls = checkpoint.completed_tool_calls;
+            }
+            emit_text(&events, &content).await;
+            return Ok(());
+        }
+
+        self.load_session_if_configured().await?;
+
+        let mut messages = checkpoint.messages;
+        let inserted_system = messages.first().map(|m| m.role) != Some(Role::System);
+        if inserted_system {
+            messages.insert(0, Message::system(self.instructions.as_ref()));
+        }
+        let turn = match checkpoint.turn_start {
+            Some(idx) => idx
+                .saturating_add(usize::from(inserted_system))
+                .min(messages.len()),
+            None => {
+                let history = complete_tool_turns(self.memory.read().await.history().await?);
+                resumed_turn_start(&messages, &history)
+            }
+        };
+
+        let has_pending = !checkpoint.pending_tool_calls.is_empty();
+        {
+            let mut out = output.lock();
+            out.iterations = checkpoint.step.saturating_add(usize::from(has_pending));
+            out.tool_calls = checkpoint.completed_tool_calls;
+            out.usage = checkpoint.usage;
+        }
+
+        let state = LoopState {
+            run_id,
+            step: checkpoint.step,
+            turn,
+            messages,
+            pending_tool_calls: checkpoint.pending_tool_calls,
+            completed: false,
+        };
+        self.drive_loop(state, schema.as_deref(), &events, output)
+            .await
+    }
+
+    async fn drive_loop(
+        self: Arc<Self>,
+        mut state: LoopState,
+        schema: Option<&OutputSchema>,
+        events: &Emitter,
+        output: &Progress,
+    ) -> Result<()> {
+        let outcome = self
+            .drive_loop_inner(&mut state, schema, events, output)
+            .await;
+        if outcome.is_err() && !state.completed {
+            if let Some(store) = &self.checkpoint_store {
+                let checkpoint =
+                    self.build_checkpoint(&state, output, CheckpointStatus::Failed, None);
+                if let Err(save_err) = store.save(&checkpoint).await {
+                    tracing::warn!(
+                        run_id = %state.run_id,
+                        error = %save_err,
+                        "failed to persist Failed checkpoint after run error"
+                    );
+                }
+            }
+        }
+        outcome
+    }
+
+    async fn drive_loop_inner(
+        self: &Arc<Self>,
+        state: &mut LoopState,
+        schema: Option<&OutputSchema>,
+        events: &Emitter,
+        output: &Progress,
+    ) -> Result<()> {
         let mut drafts = Vec::new();
         let mut retries = 0;
 
@@ -499,6 +713,40 @@ impl Engine {
         let checks_answers = self.controls.checks_answers() || schema.is_some();
         let use_stream = events.is_watched() && self.config.stream;
 
+        // When resuming from a pre-tool checkpoint, finish ONLY the pending calls
+        // at the saved `step` so their deterministic idempotency keys match exactly.
+        if !state.pending_tool_calls.is_empty() {
+            if state.step >= self.config.max_iterations {
+                return Err(Error::MaxIterations(Box::new(output.lock().clone())));
+            }
+            let calls = with_unique_ids(std::mem::take(&mut state.pending_tool_calls));
+            let assistant_idx = if state
+                .messages
+                .last()
+                .is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_some())
+            {
+                state.messages.len() - 1
+            } else {
+                let asked: Vec<ToolCall> = {
+                    let tools = self.tools.read().await;
+                    calls.iter().map(|call| replay_form(call, &tools)).collect()
+                };
+                let mut answer = Message::assistant("");
+                answer.tool_calls = Some(asked);
+                state.messages.push(answer);
+                state.messages.len() - 1
+            };
+            if self.checkpoint_store.is_some() {
+                state.pending_tool_calls = calls.clone();
+            }
+            self.execute_tool_batch(calls, false, assistant_idx, state, events, output)
+                .await;
+            state.step += 1;
+            state.pending_tool_calls.clear();
+            self.save_checkpoint(state, output, CheckpointStatus::InProgress, None)
+                .await?;
+        }
+
         while output.lock().iterations < self.config.max_iterations {
             // Read each time: a tool may have added another one.
             let definitions = self
@@ -506,25 +754,27 @@ impl Engine {
                 .filter_definitions(self.tools.read().await.definitions_shared());
             let native = schema.filter(|schema| {
                 let tools = (!definitions.is_empty()).then_some(&definitions[..]);
-                let request = LlmRequest::new(&messages, tools).with_output(schema);
+                let request = LlmRequest::new(&state.messages, tools).with_output(schema);
                 self.llm.supports_output_schema(&request)
             });
             if let Some(schema) = schema {
-                messages[0].content = self.instructions.as_ref().to_string();
-                if native.is_none() {
-                    let instruction = schema.instruction();
-                    messages[0].content = format!("{}\n\n{instruction}", self.instructions);
+                if let Some(system) = state.messages.first_mut() {
+                    system.content = self.instructions.as_ref().to_string();
+                    if native.is_none() {
+                        let instruction = schema.instruction();
+                        system.content = format!("{}\n\n{instruction}", self.instructions);
+                    }
                 }
             }
-            let in_turn = messages.len() - turn;
-            let request = self.before_model(&messages, &definitions, native, in_turn);
+            let in_turn = state.messages.len().saturating_sub(state.turn);
+            let request = self.before_model(&state.messages, &definitions, native, in_turn);
             let request = request.await?;
             let mut reply = {
                 let tools = (!definitions.is_empty()).then_some(&definitions[..]);
                 let mut request = LlmRequest::new(&request, tools);
                 request.output = native;
                 let silent = Emitter::silent();
-                let watcher = if held { &silent } else { &events };
+                let watcher = if held { &silent } else { events };
                 self.call_model(request, watcher, use_stream).await?
             };
             drop(request);
@@ -545,42 +795,89 @@ impl Engine {
                 match answer.await? {
                     Answer::Use(content) => {
                         if held {
-                            emit_text(&events, &content).await;
+                            emit_text(events, &content).await;
                         }
                         output.lock().content = content.clone();
                         // Providers reject an empty message, and once stored it
                         // would be part of every later request.
-                        if !content.trim().is_empty() {
+                        let mut final_answer = (!content.trim().is_empty()).then(|| {
                             // Checks of the answer do not see the reasoning,
                             // which may repeat what they took out.
                             let unchanged = content == reply.content;
-                            let mut answer = Message::assistant(content);
+                            let mut answer = Message::assistant(content.clone());
                             answer.reasoning_content =
                                 reply.reasoning_content.filter(|_| unchanged);
-                            messages.push(answer);
-                        }
+                            answer
+                        });
                         let first_draft = drafts.first().copied().unwrap_or(usize::MAX);
-                        let stored = (messages.into_iter().enumerate().skip(turn))
-                            .filter(|(index, _)| !drafts.contains(index))
-                            .map(|(index, mut message)| {
-                                message.images.clear();
-                                if index > first_draft {
-                                    forget_context(message.tool_calls.iter_mut().flatten());
-                                }
-                                message
-                            })
-                            .collect();
+                        let mut stored: Vec<Message> = if self.checkpoint_store.is_some() {
+                            state
+                                .messages
+                                .iter()
+                                .enumerate()
+                                .skip(state.turn)
+                                .filter(|(index, _)| !drafts.contains(index))
+                                .map(|(index, message)| {
+                                    let mut message = message.clone();
+                                    message.images.clear();
+                                    if index > first_draft {
+                                        forget_context(message.tool_calls.iter_mut().flatten());
+                                    }
+                                    message
+                                })
+                                .collect()
+                        } else {
+                            std::mem::take(&mut state.messages)
+                                .into_iter()
+                                .enumerate()
+                                .skip(state.turn)
+                                .filter(|(index, _)| !drafts.contains(index))
+                                .map(|(index, mut message)| {
+                                    message.images.clear();
+                                    if index > first_draft {
+                                        forget_context(message.tool_calls.iter_mut().flatten());
+                                    }
+                                    message
+                                })
+                                .collect()
+                        };
+                        if self.checkpoint_store.is_some() {
+                            if let Some(answer) = &final_answer {
+                                stored.push(answer.clone());
+                            }
+                        } else if let Some(answer) = final_answer.take() {
+                            stored.push(answer);
+                        }
+                        // Commit BEFORE appending `final_answer` to `state.messages` so
+                        // a commit failure leaves `state.messages` resumable.
                         self.commit(stored).await?;
+                        if let Some(answer) = final_answer {
+                            state.messages.push(answer);
+                        }
+                        state.step = output.lock().iterations;
+                        state.pending_tool_calls.clear();
+                        // Mark completed BEFORE persisting the Completed checkpoint so
+                        // a checkpoint write failure propagates without overwriting the
+                        // committed run with `CheckpointStatus::Failed`.
+                        state.completed = true;
+                        self.save_checkpoint(
+                            state,
+                            output,
+                            CheckpointStatus::Completed,
+                            Some(content),
+                        )
+                        .await?;
                         return Ok(());
                     }
                     Answer::Retry(error) => {
                         retries += 1;
+                        state.step += 1;
                         if !reply.content.is_empty() {
-                            drafts.push(messages.len());
-                            messages.push(Message::assistant(reply.content));
+                            drafts.push(state.messages.len());
+                            state.messages.push(Message::assistant(reply.content));
                         }
-                        drafts.push(messages.len());
-                        messages.push(Message::user(format!(
+                        drafts.push(state.messages.len());
+                        state.messages.push(Message::user(format!(
                             "Your answer was not accepted: {error}\nAnswer again without this problem."
                         )));
                         continue;
@@ -594,45 +891,130 @@ impl Engine {
                 output.lock().content.clear();
             } else {
                 if held {
-                    emit_text(&events, &reply.content).await;
+                    emit_text(events, &reply.content).await;
                 }
                 output.lock().content = reply.content.clone();
             }
 
             let calls = with_unique_ids(reply.tool_calls);
-            let mut asked: Vec<ToolCall> = {
+            let asked: Vec<ToolCall> = {
                 let tools = self.tools.read().await;
                 calls.iter().map(|call| replay_form(call, &tools)).collect()
             };
-            let first = {
-                let records = &mut output.lock().tool_calls;
-                let first = records.len();
-                records.extend(calls.iter().map(ToolCallRecord::pending));
-                first
-            };
-            let answers: Vec<Message> = futures::stream::iter(calls.into_iter().zip(first..))
-                .map(|(call, index)| {
-                    let engine = Arc::clone(&self);
-                    engine.call_tool(call, was_cut, events.clone(), output.clone(), index)
-                })
-                .buffered(self.limits.max_parallel)
-                .collect()
+            let mut answer = Message::assistant(reply.content);
+            answer.tool_calls = Some(asked);
+            answer.reasoning_content = reply.reasoning_content;
+            state.messages.push(answer);
+            let assistant_idx = state.messages.len() - 1;
+
+            // Pre-tool checkpoint: persisted before running side-effecting tools.
+            if self.checkpoint_store.is_some() && !was_cut {
+                state.pending_tool_calls = calls.clone();
+                self.save_checkpoint(state, output, CheckpointStatus::InProgress, None)
+                    .await?;
+            }
+
+            self.execute_tool_batch(calls, was_cut, assistant_idx, state, events, output)
                 .await;
 
-            if self.controls.has(HookEvent::BeforeTool) {
-                let records = &output.lock().tool_calls[first..];
+            state.step += 1;
+            state.pending_tool_calls.clear();
+
+            // Post-tool checkpoint: records settled tool results and next step.
+            self.save_checkpoint(state, output, CheckpointStatus::InProgress, None)
+                .await?;
+        }
+
+        Err(Error::MaxIterations(Box::new(output.lock().clone())))
+    }
+
+    async fn execute_tool_batch(
+        self: &Arc<Self>,
+        calls: Vec<ToolCall>,
+        was_cut: bool,
+        assistant_idx: usize,
+        state: &mut LoopState,
+        events: &Emitter,
+        output: &Progress,
+    ) {
+        let step = state.step;
+        let run_id = &state.run_id;
+        let first = {
+            let records = &mut output.lock().tool_calls;
+            let first = records.len();
+            records.extend(calls.iter().map(|call| {
+                let key = format!("{run_id}-{step}-{}", call.id);
+                ToolCallRecord::pending(call, Some(key))
+            }));
+            first
+        };
+        let answers: Vec<Message> = futures::stream::iter(calls.into_iter().zip(first..))
+            .map(|(call, index)| {
+                let engine = Arc::clone(self);
+                engine.call_tool(
+                    call,
+                    was_cut,
+                    events.clone(),
+                    output.clone(),
+                    index,
+                    state.run_id.clone(),
+                    step,
+                )
+            })
+            .buffered(self.limits.max_parallel)
+            .collect()
+            .await;
+
+        if self.controls.has(HookEvent::BeforeTool) {
+            let records = &output.lock().tool_calls[first..];
+            if let Some(asked) = state
+                .messages
+                .get_mut(assistant_idx)
+                .and_then(|msg| msg.tool_calls.as_mut())
+            {
                 for (call, record) in asked.iter_mut().zip(records) {
                     show_changed_arguments(call, &record.arguments);
                 }
             }
-            let mut answer = Message::assistant(reply.content);
-            answer.tool_calls = Some(asked);
-            answer.reasoning_content = reply.reasoning_content;
-            messages.push(answer);
-            messages.extend(answers);
         }
+        state.messages.extend(answers);
+    }
 
-        Err(Error::MaxIterations(Box::new(output.lock().clone())))
+    fn build_checkpoint(
+        &self,
+        state: &LoopState,
+        output: &Progress,
+        status: CheckpointStatus,
+        final_text: Option<String>,
+    ) -> RunCheckpoint {
+        let (completed_tool_calls, usage) = {
+            let out = output.lock();
+            (out.tool_calls.clone(), out.usage.clone())
+        };
+        let mut checkpoint = RunCheckpoint::new(&state.run_id, self.name.as_ref());
+        checkpoint.step = state.step;
+        checkpoint.turn_start = Some(state.turn);
+        checkpoint.messages = state.messages.clone();
+        checkpoint.pending_tool_calls = state.pending_tool_calls.clone();
+        checkpoint.completed_tool_calls = completed_tool_calls;
+        checkpoint.usage = usage;
+        checkpoint.final_text = final_text;
+        checkpoint.status = status;
+        checkpoint
+    }
+
+    async fn save_checkpoint(
+        &self,
+        state: &LoopState,
+        output: &Progress,
+        status: CheckpointStatus,
+        final_text: Option<String>,
+    ) -> Result<()> {
+        let Some(store) = &self.checkpoint_store else {
+            return Ok(());
+        };
+        let checkpoint = self.build_checkpoint(state, output, status, final_text);
+        store.save(&checkpoint).await
     }
 
     /// Get one model reply, passing its text on as it arrives if someone watches.
@@ -718,6 +1100,7 @@ impl Engine {
     /// Settle one tool call. Never fails: whatever goes wrong becomes the
     /// result, so that the model gets exactly one answer per call. Returns that
     /// answer and keeps the record of the call at `index` in `output` current.
+    #[allow(clippy::too_many_arguments)]
     async fn call_tool(
         self: Arc<Self>,
         call: ToolCall,
@@ -725,7 +1108,11 @@ impl Engine {
         events: Emitter,
         output: Progress,
         index: usize,
+        run_id: String,
+        step: usize,
     ) -> Message {
+        let tool_ctx = ToolExecutionContext::new(run_id, step, &call.id);
+        let idempotency_key = tool_ctx.idempotency_key.clone();
         // What hooks want the model to read beside the result.
         let mut notes = Vec::new();
         let mut arguments = parse_arguments(call.arguments())
@@ -748,7 +1135,10 @@ impl Engine {
                     record.arguments = arguments.clone();
                     record.started = true;
                 }
-                let mut result = match self.run_tool(&call, tool, arguments.clone()).await {
+                let mut result = match self
+                    .run_tool(&call, tool, arguments.clone(), tool_ctx)
+                    .await
+                {
                     Ok(value) => ToolResult::success(call.name(), value),
                     Err(error) => ToolResult::failure(call.name(), error.to_string()),
                 };
@@ -767,6 +1157,7 @@ impl Engine {
         let message = Message::tool(&call.id, text);
         output.lock().tool_calls[index] = ToolCallRecord {
             id: call.id,
+            idempotency_key: Some(idempotency_key),
             arguments,
             started,
             result,
@@ -840,6 +1231,7 @@ impl Engine {
         call: &ToolCall,
         tool: Arc<dyn Tool>,
         arguments: Value,
+        tool_ctx: ToolExecutionContext,
     ) -> Result<Value> {
         let tool_name = call.name();
         let otel_name = format!("execute_tool {tool_name}");
@@ -859,7 +1251,9 @@ impl Engine {
 
             // A JoinSet aborts its task when dropped, i.e. on timeout or cancellation.
             let mut task = JoinSet::new();
-            let work = as_tool::carry(async move { tool.execute(arguments).await });
+            let work = as_tool::carry(scope_tool_context(tool_ctx, async move {
+                tool.execute(arguments).await
+            }));
             task.spawn(crate::handoff::inherit_scope(work).instrument(record_span.clone()));
 
             let joined = match self.limits.timeout {
@@ -1081,6 +1475,24 @@ fn error_type_name(error: &Error) -> &'static str {
         Error::Http(_) => "http",
         Error::Io(err) if err.kind() == std::io::ErrorKind::TimedOut => "timeout",
         Error::Io(_) => "io",
+    }
+}
+
+/// Determine the starting index of the current turn when resuming `messages`
+/// against an agent's existing `history` (assuming `messages[0]` is `System`).
+fn resumed_turn_start(messages: &[Message], history: &[Message]) -> usize {
+    let Some(body) = messages.get(1..) else {
+        return messages.len();
+    };
+    if !history.is_empty()
+        && body.len() >= history.len()
+        && body.iter().zip(history.iter()).all(|(a, b)| {
+            a.role == b.role && a.content == b.content && a.tool_call_id == b.tool_call_id
+        })
+    {
+        1 + history.len()
+    } else {
+        1
     }
 }
 

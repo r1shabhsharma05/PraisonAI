@@ -350,6 +350,40 @@ def _parse_auth_scopes(gw_data: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
 parse_auth_scopes = _parse_auth_scopes  # public name for other PraisonAI packages (G-22); the private name stays
 
 
+_DEVICE_IDENTITY_MODES = ("off", "required")
+
+
+def _check_device_identity(mode: Any, devices: Any) -> Tuple[str, List[str]]:
+    """Validate and normalise ``device_identity`` and the approved ``devices``."""
+    if mode is None or mode is False:  # YAML reads a bare ``off`` as false
+        mode = "off"
+    if not isinstance(mode, str) or mode not in _DEVICE_IDENTITY_MODES:
+        raise ValueError("gateway.auth.device_identity must be 'off' or 'required'")
+    devices = [] if devices is None else devices
+    if not isinstance(devices, (list, tuple)) or any(
+        not isinstance(d, str) or not d.strip() for d in devices
+    ):
+        raise ValueError("gateway.auth.devices must be a list of device ids")
+    devices = [d.strip().lower() for d in devices]
+    if mode == "required" and not devices:
+        raise ValueError("gateway.auth.device_identity 'required' needs at least one id in gateway.auth.devices")
+    return mode, devices
+
+
+def parse_device_identity(
+    gw_data: Mapping[str, Any], *, mode: Any = "off", devices: Any = ()
+) -> Tuple[str, List[str]]:
+    """Read ``gateway.auth.device_identity`` and ``gateway.auth.devices``.
+
+    A key that is not written keeps ``mode`` or ``devices``.
+    """
+    auth_section = gw_data.get("auth")
+    if isinstance(auth_section, Mapping):
+        mode = auth_section.get("device_identity", mode)
+        devices = auth_section.get("devices", devices)
+    return _check_device_identity(mode, devices)
+
+
 def _check_typo_keys(
     data: Mapping[str, Any],
     reserved: Set[str],
@@ -1430,6 +1464,12 @@ class GatewayConfig:
             the HTTP approval endpoints are not yet filtered per agent
             (tracked in #5151), so do not grant ``approvals`` to a token that
             must not act on other agents' requests.
+        device_identity: ``"off"`` (default) or ``"required"``. When required,
+            a ``/ws`` client must also prove it holds the key of a device in
+            ``devices``. This adds to the token or trusted-proxy sign-in and
+            grants nothing. HTTP routes keep their token check.
+        devices: Approved device ids. Adding an id approves a device and
+            removing it revokes the device.
     """
     
     host: str = "127.0.0.1"
@@ -1527,6 +1567,11 @@ class GatewayConfig:
     # Issue #8279: trusted-proxy operator auth policy (kept last to preserve
     # positional GatewayConfig(...) call compatibility).
     trusted_proxy_auth: Optional[TrustedProxyAuthConfig] = None
+    # Per-device sign-in on ``/ws``, on top of the token or trusted-proxy
+    # sign-in. ``required`` admits only the device ids in ``devices``; HTTP
+    # routes keep their token check (kept last for positional calls).
+    device_identity: str = "off"
+    devices: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Post-initialization to set bind_host from host if not specified and validate values."""
@@ -1536,6 +1581,9 @@ class GatewayConfig:
             self.trusted_proxy_auth = TrustedProxyAuthConfig.from_dict(
                 self.trusted_proxy_auth
             )
+        self.device_identity, self.devices = _check_device_identity(
+            self.device_identity, self.devices
+        )
         if self.max_buffered_bytes < 0:
             raise ValueError(
                 "max_buffered_bytes must be >= 0 (use 0 to disable slow-consumer checks)"
@@ -1707,6 +1755,10 @@ class GatewayConfig:
         }
         if self.trusted_proxy_auth is not None:
             data["auth"] = {"trusted_proxy": self.trusted_proxy_auth.to_dict()}
+        if self.device_identity != "off" or self.devices:
+            data.setdefault("auth", {}).update(
+                device_identity=self.device_identity, devices=list(self.devices)
+            )
         return data
 
     @classmethod
@@ -1734,6 +1786,7 @@ class GatewayConfig:
             if isinstance(raw_trusted, (list, tuple))
             else []
         )
+        device_identity, devices = parse_device_identity(data)
         return cls(
             host=data.get("host", "127.0.0.1"),
             port=data.get("port", 8765),
@@ -1782,6 +1835,8 @@ class GatewayConfig:
             control=EmergencyStopConfig.from_dict(data.get("control")),
             attachments=AttachmentConfig.from_dict(data.get("attachments")),
             trusted_proxy_auth=parse_trusted_proxy_auth(data),
+            device_identity=device_identity,
+            devices=devices,
         )
 
     @property
@@ -1956,7 +2011,10 @@ class MultiChannelGatewayConfig:
             )
             if isinstance(gw_data.get("auth"), dict):
                 _check_unknown_keys(
-                    gw_data["auth"], {"tokens", "trusted_proxy"}, "gateway.auth", strict
+                    gw_data["auth"],
+                    {"tokens", "trusted_proxy", "device_identity", "devices"},
+                    "gateway.auth",
+                    strict,
                 )
         
         gateway_config = GatewayConfig._from_mapping(

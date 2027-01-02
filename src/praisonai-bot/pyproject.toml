@@ -52,6 +52,10 @@ bot-whatsapp-web = [
     "neonize>=0.3.14",
     "qrcode>=7.0",
 ]
+# Per-device sign-in on the gateway (gateway.auth.device_identity).
+device-identity = [
+    "cryptography>=41.0",
+]
 all = [
     "praisonai-bot[gateway,bot]",
 ]

@@ -111,3 +111,32 @@ def test_agent_start_stream_replays_reasoning_for_each_tool_round():
     assert [m["reasoning_content"] for m in second_followup if m["role"] == "assistant"] == [
         "first round", "second round",
     ]
+
+
+def test_the_private_text_filter_covers_replayed_reasoning():
+    from praisonaiagents.trace.redact import disable_pii_redaction, enable_pii_redaction
+
+    def get_value() -> int:
+        """Return the fixture value."""
+        return 42
+
+    call = SimpleNamespace(id="call-1", index=0, type="function",
+                           function=SimpleNamespace(name="get_value", arguments="{}"))
+    disable_pii_redaction()
+    enable_pii_redaction()
+    try:
+        agent = Agent(name="fixture", llm="deepseek-flash", tools=[get_value])
+        fake = MagicMock()
+        fake.build_messages.return_value = ([{"role": "user", "content": "fixture"}], "fixture")
+        create = fake.sync_client.chat.completions.create
+        create.side_effect = [
+            iter([_chunk(SimpleNamespace(content=None, reasoning_content="mail bob@corp.example",
+                                         tool_calls=[call]), "tool_calls")]),
+            iter([_chunk(SimpleNamespace(content="done", tool_calls=None), "stop")]),
+        ]
+        agent._Agent__openai_client = fake
+        assert "".join(agent.start("get the value", stream=True)) == "done"
+    finally:
+        disable_pii_redaction()
+    followup = create.call_args_list[1].kwargs["messages"]
+    assert [m["reasoning_content"] for m in followup if m["role"] == "assistant"] == ["mail [REDACTED-EMAIL]"]

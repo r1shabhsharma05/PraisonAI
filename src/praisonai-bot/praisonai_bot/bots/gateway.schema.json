@@ -1286,7 +1286,7 @@
     },
     "GatewayAuthSchema": {
       "additionalProperties": false,
-      "description": "Typed schema for ``gateway.auth`` (tokens and trusted_proxy).",
+      "description": "Typed schema for ``gateway.auth`` (sign-in on ``/ws`` and HTTP).",
       "properties": {
         "tokens": {
           "anyOf": [
@@ -1313,6 +1313,39 @@
             }
           ],
           "default": null
+        },
+        "device_identity": {
+          "anyOf": [
+            {
+              "enum": [
+                "off",
+                "required"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With required, a /ws client must also prove it holds the key of a device in devices. HTTP routes keep their token check.",
+          "title": "Device Identity"
+        },
+        "devices": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Approved device ids.",
+          "title": "Devices"
         }
       },
       "title": "GatewayAuthSchema",

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
 use futures::stream::{self, BoxStream};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -13,25 +14,30 @@ use crate::llm::{ToolCall, Usage};
 use crate::tools::ToolResult;
 
 /// Everything one agent run produced.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RunOutput {
     /// The text of the last model reply.
     pub content: String,
     /// Why the last model reply ended, as the provider named it. `"length"`
     /// means `content` was cut off at the token limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
     /// Tokens summed over the model calls that reported usage, or `None` if
     /// none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     /// Number of model calls made.
+    #[serde(default)]
     pub iterations: usize,
     /// Every tool call the model asked for, in order, including the ones that
     /// failed or were not run.
+    #[serde(default)]
     pub tool_calls: Vec<ToolCallRecord>,
     /// What guardrails and the output schema objected to without ending the
     /// run: answers that were sent back, failures that were let through, and the reason if `content`
     /// is a fallback.
+    #[serde(default)]
     pub guardrail_failures: Vec<String>,
 }
 
@@ -43,12 +49,16 @@ impl RunOutput {
 }
 
 /// A tool call the model asked for, and what came of it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ToolCallRecord {
     /// Call ID. Unique within one model reply, also when the provider sent
     /// none or repeated one.
     pub id: String,
+    /// Deterministic idempotency key (`{run_id}-{step}-{tool_call_id}`) for
+    /// engine-dispatched tool calls, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     /// The arguments used. Arguments that could not be parsed are kept as the
     /// raw string. `Null` if the run ended before the call was checked.
     pub arguments: Value,
@@ -61,9 +71,10 @@ pub struct ToolCallRecord {
 
 impl ToolCallRecord {
     /// A call that is not settled yet. This is what stays if the run ends first.
-    pub(super) fn pending(call: &ToolCall) -> Self {
+    pub(super) fn pending(call: &ToolCall, idempotency_key: Option<String>) -> Self {
         Self {
             id: call.id.clone(),
+            idempotency_key,
             // Checks may still take secrets out of them.
             arguments: Value::Null,
             started: false,

@@ -23,7 +23,7 @@ def test_gateway_start_reads_the_skipped_variables_from_the_user_file(tmp_path, 
     """What the warning says: ``praisonai gateway start`` takes them from ~/.praisonai/.env."""
     from praisonai_bot.cli.features.gateway import _load_praisonai_env_file
 
-    for name in ("PRAISONAI_PYTHON", "PRAISONAI_AUTO_APPROVE", "PRAISONAI_ENV_FILE"):
+    for name in ("PRAISONAI_PYTHON", "PRAISONAI_AUTO_APPROVE", "PRAISONAI_ENV_FILE", "PRAISONAI_HOME"):
         monkeypatch.setenv(name, "x")
         monkeypatch.delenv(name)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))

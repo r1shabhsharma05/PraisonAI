@@ -1,6 +1,6 @@
 # Rust Feature Parity Tracker
 
-> **Python Features:** 435 | **Rust Features:** 745 | **Parity:** 66.2%
+> **Python Features:** 435 | **Rust Features:** 753 | **Parity:** 66.2%
 
 > [!IMPORTANT]
 > **What this measures:** whether a matching *exported symbol name* exists in the
@@ -15,7 +15,7 @@
 | Metric | Count |
 |--------|-------|
 | Python Core Features | 435 |
-| Rust Features | 745 |
+| Rust Features | 753 |
 | **Actual Gap Count** | **147** |
 | Language Limitations (N/A) | 4 |
 | **Parity** | **66.2%** |
@@ -102,6 +102,8 @@
 - ✅ `CachingConfig`
 - ✅ `CachingPreset`
 - ✅ `CallbackApprover`
+- ✅ `CheckpointStatus`
+- ✅ `CheckpointStore`
 - ✅ `Chunking`
 - ✅ `ChunkingConfig`
 - ✅ `ChunkingStrategy`
@@ -191,6 +193,7 @@
 - ✅ `FastContext`
 - ✅ `FastContextConfig`
 - ✅ `FastContextResult`
+- ✅ `FileCheckpointStore`
 - ✅ `FileMatch`
 - ✅ `FileSearchCall`
 - ✅ `FileSessionStore`
@@ -252,6 +255,7 @@
 - ✅ `ImageInput`
 - ✅ `ImageResult`
 - ✅ `InMemoryAdapter`
+- ✅ `InMemoryCheckpointStore`
 - ✅ `InMemorySessionStore`
 - ✅ `InMemoryVectorStore`
 - ✅ `IndexStats`
@@ -469,6 +473,7 @@
 - ✅ `Role`
 - ✅ `Route`
 - ✅ `RoutingConditionProtocol`
+- ✅ `RunCheckpoint`
 - ✅ `RunOutput`
 - ✅ `RunnableAgentProtocol`
 - ✅ `SandboxConfig`
@@ -539,6 +544,7 @@
 - ✅ `ToolCallRecord`
 - ✅ `ToolCallResult`
 - ✅ `ToolDefinition`
+- ✅ `ToolExecutionContext`
 - ✅ `ToolPluginProtocol`
 - ✅ `ToolProtocol`
 - ✅ `ToolRegistry`
@@ -603,6 +609,8 @@
 - ✅ `create_context_agent`
 - ✅ `create_context_agent_with_config`
 - ✅ `credit_card_rule`
+- ✅ `current_idempotency_key`
+- ✅ `current_tool_context`
 - ✅ `current_tool_policy`
 - ✅ `deduplicate_chunks`
 - ✅ `delegation_chain`

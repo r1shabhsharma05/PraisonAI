@@ -1103,11 +1103,20 @@ class TrustedProxyAuthSchema(BaseModel):
 
 
 class GatewayAuthSchema(BaseModel):
-    """Typed schema for ``gateway.auth`` (tokens and trusted_proxy)."""
+    """Typed schema for ``gateway.auth`` (sign-in on ``/ws`` and HTTP)."""
     model_config = ConfigDict(extra="forbid")
 
     tokens: Optional[List[TokenGrantSchema]] = None
     trusted_proxy: Optional[TrustedProxyAuthSchema] = None
+    device_identity: Optional[Literal["off", "required"]] = Field(
+        None, description="With required, a /ws client must also prove it holds the key of a device in devices. HTTP routes keep their token check.",
+    )
+    devices: Optional[List[str]] = Field(None, description="Approved device ids.")
+
+    @field_validator("device_identity", mode="before")
+    @classmethod
+    def _bare_off(cls, v: Any) -> Any:
+        return "off" if v is False else v  # YAML reads a bare ``off`` as false
 
 
 class GatewayExecutorLimitsSchema(BaseModel):

@@ -124,6 +124,73 @@ impl Agent {
         self.execute_tracked(prompt, &Progress::default()).await
     }
 
+    /// Run a prompt with a caller-provided `run_id`.
+    ///
+    /// When a [`CheckpointStore`](crate::CheckpointStore) is configured on the
+    /// agent, step checkpoints are saved under `run_id` so the run can later be
+    /// resumed with [`resume_run`](Self::resume_run). Every tool call during the
+    /// run receives a deterministic idempotency key formatted as
+    /// `{run_id}-{step}-{tool_call_id}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`](crate::Error::Config) if `run_id` is empty or
+    /// blank, plus any errors of [`execute`](Self::execute).
+    pub async fn execute_with_run_id(
+        &self,
+        prompt: &str,
+        run_id: impl Into<String>,
+    ) -> Result<RunOutput> {
+        let run_id = run_id.into();
+        crate::checkpoint::validate_run_id(&run_id)?;
+        let schema = self.engine.output_schema.clone();
+        let prompt = prompt.to_string();
+        Arc::clone(&self.engine)
+            .run_with_id(
+                run_id,
+                prompt,
+                Vec::new(),
+                schema,
+                Emitter::silent(),
+                Progress::default(),
+            )
+            .await
+    }
+
+    /// Resume a previously checkpointed run by `run_id`.
+    ///
+    /// Requires a [`CheckpointStore`](crate::CheckpointStore) configured via
+    /// [`AgentBuilder::checkpoint_store`](AgentBuilder::checkpoint_store)
+    /// (returns [`Error::Config`](crate::Error::Config) if none is set) and a
+    /// persisted checkpoint for `run_id` (returns
+    /// [`Error::Agent`](crate::Error::Agent) if none exists).
+    ///
+    /// If the checkpoint status is
+    /// [`CheckpointStatus::Completed`](crate::CheckpointStatus::Completed),
+    /// returns the completed [`RunOutput`] immediately without invoking the LLM
+    /// or any tools again. Otherwise restores `step`, `messages`,
+    /// `completed_tool_calls`, and `usage`; executes any `pending_tool_calls`
+    /// with the exact same deterministic `{run_id}-{step}-{tool_call_id}`
+    /// idempotency keys; checkpoints progress; and continues the loop until
+    /// completion.
+    pub async fn resume_run(&self, run_id: &str) -> Result<RunOutput> {
+        crate::checkpoint::validate_run_id(run_id)?;
+        if self.engine.checkpoint_store.is_none() {
+            return Err(Error::config(
+                "cannot resume a run without a configured checkpoint_store",
+            ));
+        }
+        let schema = self.engine.output_schema.clone();
+        Arc::clone(&self.engine)
+            .resume(
+                run_id.to_string(),
+                schema,
+                Emitter::silent(),
+                Progress::default(),
+            )
+            .await
+    }
+
     /// [`execute`](Self::execute) for callers that may drop the run or catch its
     /// panic, and must then say what it did.
     pub(crate) async fn execute_tracked(

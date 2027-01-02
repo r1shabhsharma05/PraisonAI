@@ -47,6 +47,7 @@ pub mod agents;
 mod blocking;
 pub mod bots;
 pub mod bus;
+pub mod checkpoint;
 pub mod conditions;
 pub mod config;
 pub mod context;
@@ -95,6 +96,9 @@ pub mod parity;
 pub use agent::{
     delegation_chain, Agent, AgentBuilder, AgentConfig, AgentEvent, AgentEventStream, AgentTool,
     RunOutput, ToolCallRecord,
+};
+pub use checkpoint::{
+    CheckpointStatus, CheckpointStore, FileCheckpointStore, InMemoryCheckpointStore, RunCheckpoint,
 };
 pub use config::{
     // Feature configs
@@ -158,7 +162,10 @@ pub use session::{
     SessionStore,
 };
 pub use task::{OnError, Task, TaskBuilder, TaskConfig, TaskOutput, TaskStatus, TaskType};
-pub use tools::{validate_tool_name, FunctionTool, Tool, ToolDefinition, ToolRegistry, ToolResult};
+pub use tools::{
+    current_idempotency_key, current_tool_context, validate_tool_name, FunctionTool, Tool,
+    ToolDefinition, ToolExecutionContext, ToolRegistry, ToolResult,
+};
 pub use workflows::{
     AgentFlow, AgentTeam, Loop, Parallel, Process, Repeat, Route, StepResult, WorkflowContext,
     WorkflowRun,

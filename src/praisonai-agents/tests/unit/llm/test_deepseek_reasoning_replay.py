@@ -12,6 +12,9 @@ from praisonaiagents import Agent
 pytest.importorskip("litellm")
 
 
+_THOUGHT = "thought "
+
+
 class _ThinkingServer(BaseHTTPRequestHandler):
     """Asks for the tool twice, each time with reasoning, then answers."""
 
@@ -37,7 +40,7 @@ class _ThinkingServer(BaseHTTPRequestHandler):
             call_id = f"call{len(turns)}"
             call = {"index": 0, "id": call_id, "type": "function",
                     "function": {"name": "lookup", "arguments": json.dumps({"key": call_id})}}
-            parts = [{"reasoning_content": "thought "}, {"reasoning_content": call_id}, {"tool_calls": [call]}]
+            parts = [{"reasoning_content": _THOUGHT}, {"reasoning_content": call_id}, {"tool_calls": [call]}]
             finish = "tool_calls"
         base = {"id": "x", "created": 1, "model": body["model"]}
         if body.get("stream"):
@@ -136,6 +139,31 @@ def test_other_providers_do_not_get_the_field(server, way):
     assert ASK[way](_agent(server, "xai/grok-4.7")) == "done"
     assert len(server.seen) == 3
     assert "reasoning_content" not in json.dumps(server.seen)
+
+
+@pytest.fixture
+def private_text_filter():
+    from praisonaiagents.trace.redact import disable_pii_redaction, enable_pii_redaction
+
+    disable_pii_redaction()
+    enable_pii_redaction()
+    yield
+    disable_pii_redaction()
+
+
+# The filter is part of an Agent's turn, so the way that asks the LLM object directly is not one of these.
+FILTERED = {**{way: ask for way, ask in ASK.items() if way != "achat, streamed"},
+            "achat, streamed": lambda agent: asyncio.run(agent.achat("go", stream=True))}
+
+
+@pytest.mark.parametrize("way", FILTERED)
+def test_the_private_text_filter_covers_the_reasoning_that_goes_back(server, private_text_filter, monkeypatch, way):
+    import sys
+
+    monkeypatch.setattr(sys.modules[__name__], "_THOUGHT", "mail bob@corp.example about ")
+    assert FILTERED[way](_agent(server, "deepseek/deepseek-flash")) == "done"
+    assert _reasoning(server) == ["mail [REDACTED-EMAIL] about call0", "mail [REDACTED-EMAIL] about call1"]
+    assert "bob@corp.example" not in json.dumps(server.seen)
 
 
 def test_reasoning_of_another_model_does_not_go_to_deepseek(server):

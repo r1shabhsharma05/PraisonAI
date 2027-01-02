@@ -117,8 +117,9 @@ class MigrationFlow:
             # Single file
             with open(source, 'r', encoding='utf-8') as f:
                 content = f.read()
-            context.files[str(source)] = FileContext(
-                path=str(source),
+            # By name, like a folder's files: the reply's names are output paths.
+            context.files[source.name] = FileContext(
+                path=source.name,
                 content=content
             )
         else:
@@ -451,12 +452,25 @@ Analyze the errors and suggest fixes.
                 result.converted_files[filename] = content
     
     def _save_converted_files(self, result: MigrationResult) -> None:
-        """Save converted files to output directory."""
+        """Save converted files to output directory.
+
+        A name that does not stay inside the output directory is not written;
+        it is reported in ``result.errors`` and the result is not a success.
+        """
+        from praisonaiagents.tools.path_safety import resolve_inside
+
         output_dir = Path(self.output_path)
         output_dir.mkdir(parents=True, exist_ok=True)
         
         for filename, content in result.converted_files.items():
-            filepath = output_dir / filename
+            try:
+                filepath = Path(resolve_inside(str(output_dir), filename))
+            except ValueError:
+                result.success = False
+                result.files_converted -= 1
+                result.files_failed += 1
+                result.errors.append(f"Not saved, not inside {output_dir}: {filename!r}")
+                continue
             filepath.parent.mkdir(parents=True, exist_ok=True)
             with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(content)

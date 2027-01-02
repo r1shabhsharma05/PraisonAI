@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tokio::sync::RwLock;
 
+use crate::checkpoint::CheckpointStore;
 use crate::config::MemoryConfig;
 use crate::context::ContextConfig;
 use crate::display::{ApprovalGate, Approver, RiskLevel};
@@ -85,6 +86,7 @@ pub struct AgentBuilder {
     context: Option<ContextConfig>,
     session_id: Option<String>,
     session_store: Option<Arc<dyn SessionStore>>,
+    checkpoint_store: Option<Arc<dyn CheckpointStore>>,
     skills: Option<String>,
     skill_allowed_tools: Option<Vec<String>>,
     output_schema: Option<OutputSchema>,
@@ -109,6 +111,7 @@ impl AgentBuilder {
             context: None,
             session_id: None,
             session_store: None,
+            checkpoint_store: None,
             skills: None,
             skill_allowed_tools: None,
             output_schema: None,
@@ -402,6 +405,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Persist durable step checkpoints using `store`, enabling crash recovery
+    /// via [`Agent::resume_run`](super::Agent::resume_run).
+    ///
+    /// Zero overhead when not configured.
+    pub fn checkpoint_store(mut self, store: impl CheckpointStore + 'static) -> Self {
+        self.checkpoint_store = Some(Arc::new(store));
+        self
+    }
+
     /// Append these skills to the instructions, each with its description and,
     /// if loaded, its own instructions, and enforce their `allowed_tools`
     /// restrictions. A second call replaces the skills and tool allowlist of
@@ -596,6 +608,7 @@ impl AgentBuilder {
             engine: Arc::new(Engine {
                 session_id: self.session_id,
                 session: self.session_store.map(SessionLink::new),
+                checkpoint_store: self.checkpoint_store,
                 id,
                 name,
                 instructions,
