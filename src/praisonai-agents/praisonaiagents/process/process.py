@@ -11,11 +11,28 @@ from ..output.models import TaskOutput
 from ..task.task import Task
 from ..main import clean_triple_backticks, display_error
 from ..run_outcome import AgentRunOutcome, RunStatus, validate_decision_string
+from ..conditions.evaluator import DictCondition
 from .manager_schema import ManagerInstructions
 import csv
 import os
 
 logger = get_logger(__name__)
+
+
+def _condition_targets(condition, decision, default=None):
+    """Targets for ``decision`` in a task ``condition`` dict, or ``default``.
+
+    Route keys match the way ``DictCondition`` matches them -- case-insensitively
+    and ignoring surrounding whitespace -- because the decision reaching this
+    lookup is already lowercased model text: a route declared ``"Approved"``
+    must not miss and end the workflow as if it were an exit condition.
+    """
+    if not isinstance(condition, dict) or decision is None:
+        return default
+    cond = DictCondition(condition)
+    if not cond.evaluate({"decision": decision}):
+        return default
+    return cond.get_target({"decision": decision})
 
 
 def task_choices(task) -> List[str]:
@@ -667,7 +684,7 @@ class Process:
             routed = self._resolve_when_routing(loop_task)
             if routed or not loop_task.next_tasks:
                 return routed
-        target = (loop_task.condition or {}).get("done", loop_task.next_tasks)
+        target = _condition_targets(loop_task.condition, "done", loop_task.next_tasks)
         name = next(iter(target), None) if isinstance(target, (list, tuple)) else target
         next_task = self._task_by_name(name) if name else None
         if next_task:
@@ -995,7 +1012,7 @@ class Process:
             if self._has_when_routing(task) and task.then_task in tasks_by_name:
                 targets.append(task.then_task)
             elif task.task_type == "loop":
-                after = (task.condition or {}).get("done", task.next_tasks)
+                after = _condition_targets(task.condition, "done", task.next_tasks)
                 first = next(iter(after), None) if isinstance(after, (list, tuple)) else after
                 if first in tasks_by_name:
                     targets.append(first)
@@ -1379,7 +1396,7 @@ Subtask: {st.name}
                             if current_task.task_type == "loop" and all(t.status == "completed" for t in subtasks):
                                 decision_str = "done"
                             
-                            target_tasks = current_task.condition.get(decision_str, []) if decision_str else []
+                            target_tasks = _condition_targets(current_task.condition, decision_str, []) if decision_str else []
                             task_value = target_tasks[0] if isinstance(target_tasks, list) else target_tasks
                             next_task = self._task_by_name(task_value)
                             if next_task:
@@ -1476,7 +1493,7 @@ Subtask: {st.name}
                     # Check if task has conditions and next_tasks
                     if current_task.condition:
                         # Get target task based on decision
-                        target_tasks = current_task.condition.get(decision_str, [])
+                        target_tasks = _condition_targets(current_task.condition, decision_str, [])
                         # Handle all forms of exit conditions.
                         # An exit condition terminates the entire team workflow
                         # (including any remaining pending fan-out branches),
